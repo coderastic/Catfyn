@@ -30,6 +30,8 @@ pub struct Frame {
 pub struct Pointer {
     last_move: Option<Instant>,
     wheel_acc: f32,
+    primary_down: bool,
+    secondary_down: bool,
 }
 
 impl Default for Pointer {
@@ -43,6 +45,8 @@ impl Pointer {
         Self {
             last_move: None,
             wheel_acc: 0.0,
+            primary_down: false,
+            secondary_down: false,
         }
     }
 
@@ -55,14 +59,25 @@ impl Pointer {
                     Event::PointerMoved(p) => f.moved_to = Some(*p),
                     Event::PointerButton {
                         pos,
-                        button,
-                        pressed: false,
+                        button: PointerButton::Primary,
+                        pressed,
                         ..
-                    } => match button {
-                        PointerButton::Primary => f.click = Some(*pos),
-                        PointerButton::Secondary => f.back = true,
-                        _ => {}
-                    },
+                    } => {
+                        if !pressed && self.primary_down {
+                            f.click = Some(*pos);
+                        }
+                        self.primary_down = *pressed;
+                    }
+                    Event::PointerButton {
+                        button: PointerButton::Secondary,
+                        pressed,
+                        ..
+                    } => {
+                        if !pressed && self.secondary_down {
+                            f.back = true;
+                        }
+                        self.secondary_down = *pressed;
+                    }
                     Event::MouseWheel { unit, delta, .. } => {
                         self.wheel_acc += match unit {
                             MouseWheelUnit::Point => delta.y / POINTS_PER_STEP,
@@ -94,5 +109,43 @@ impl Pointer {
             ctx.request_repaint_after(HIDE_AFTER);
         }
         f
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn button_release_from_another_window_is_ignored() {
+        let ctx = egui::Context::default();
+        let mut pointer = Pointer::new();
+        let button = |button, pressed| Event::PointerButton {
+            pos: Pos2::new(10.0, 20.0),
+            button,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let mut frame = |events| {
+            let mut result = Frame::default();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    result = pointer.collect(ui.ctx());
+                },
+            );
+            output.textures_delta.clear();
+            result
+        };
+        for b in [PointerButton::Primary, PointerButton::Secondary] {
+            let release = frame(vec![button(b, false)]);
+            assert!(release.click.is_none() && !release.back);
+            let click = frame(vec![button(b, true), button(b, false)]);
+            assert_eq!(click.click.is_some(), b == PointerButton::Primary);
+            assert_eq!(click.back, b == PointerButton::Secondary);
+        }
     }
 }

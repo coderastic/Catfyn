@@ -147,17 +147,20 @@ impl Images {
     }
 }
 
+/// Apply dimension limits before allocating the decoded pixel buffer.
+pub fn decode_png(path: &str) -> Option<image::DynamicImage> {
+    let mut reader = image::ImageReader::open(path).ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(DECODE_LIMIT);
+    limits.max_image_height = Some(DECODE_LIMIT);
+    reader.limits(limits);
+    reader.decode().ok()
+}
+
 fn load_png(path: &str, max_side: u32) -> Option<ColorImage> {
-    if !path.ends_with(".png") {
-        return None;
-    }
-    let bytes = std::fs::read(path).ok()?;
-    let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    let img = decode_png(path)?.into_rgba8();
     let (w, h) = img.dimensions();
-    if w == 0 || h == 0 || w > DECODE_LIMIT || h > DECODE_LIMIT {
-        return None;
-    }
-    let (w, h, px) = shrink(w, h, img.as_raw().to_vec(), max_side);
+    let (w, h, px) = shrink(w, h, img.into_raw(), max_side);
     Some(ColorImage::from_rgba_unmultiplied(
         [w as usize, h as usize],
         &px,
@@ -171,22 +174,24 @@ pub fn shrink(w: u32, h: u32, px: Vec<u8>, max: u32) -> (u32, u32, Vec<u8>) {
     if k <= 1 {
         return (w, h, px);
     }
-    let (nw, nh) = ((w / k).max(1), (h / k).max(1));
+    let (nw, nh) = (w.div_ceil(k), h.div_ceil(k));
     let mut out = vec![0u8; (nw * nh * 4) as usize];
     for y in 0..nh {
         for x in 0..nw {
-            let mut acc = [0u32; 4];
-            for dy in 0..k {
-                for dx in 0..k {
-                    let i = (((y * k + dy) * w + (x * k + dx)) * 4) as usize;
+            let mut acc = [0u64; 4];
+            let columns = (w - x * k).min(k);
+            let rows = (h - y * k).min(k);
+            for dy in 0..rows {
+                for dx in 0..columns {
+                    let i = (((y * k + dy) * w + x * k + dx) * 4) as usize;
                     for c in 0..4 {
-                        acc[c] += px[i + c] as u32;
+                        acc[c] += u64::from(px[i + c]);
                     }
                 }
             }
             let o = ((y * nw + x) * 4) as usize;
             for c in 0..4 {
-                out[o + c] = (acc[c] / (k * k)) as u8;
+                out[o + c] = (acc[c] / u64::from(columns * rows)) as u8;
             }
         }
     }
@@ -196,6 +201,17 @@ pub fn shrink(w: u32, h: u32, px: Vec<u8>, max: u32) -> (u32, u32, Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::shrink;
+
+    #[test]
+    fn shrink_includes_partial_blocks_on_single_pixel_strips() {
+        let px: Vec<_> = [10, 20, 30, 40, 50]
+            .into_iter()
+            .flat_map(|v| [v; 4])
+            .collect();
+        let expected = [[15; 4], [35; 4], [50; 4]].concat();
+        assert_eq!(shrink(5, 1, px.clone(), 3), (3, 1, expected.clone()));
+        assert_eq!(shrink(1, 5, px, 3), (1, 3, expected));
+    }
 
     #[test]
     fn shrink_box_averages_and_keeps_small_pictures() {

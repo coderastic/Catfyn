@@ -31,7 +31,6 @@
 
 use crate::jellyfin::{Account, Backend, ExternalSub, Item, Server, is_token_like};
 use crate::mpv::{Json, parse_json};
-use std::path::PathBuf;
 
 pub const PRODUCT: &str = "Catfyn";
 pub const PORT: u16 = 32400;
@@ -58,7 +57,10 @@ pub fn header_text(device_id: &str, token: Option<&str>) -> String {
 }
 
 /// [`header_text`] in a private file for `curl -H @file`.
-pub fn header_file(device_id: &str, token: Option<&str>) -> crate::error::Result<PathBuf> {
+pub fn header_file(
+    device_id: &str,
+    token: Option<&str>,
+) -> crate::error::Result<crate::jellyfin::RequestHeaders> {
     crate::jellyfin::write_headers("plex", &header_text(device_id, token))
 }
 

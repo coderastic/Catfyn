@@ -1152,9 +1152,13 @@ impl Fin {
         match result {
             Ok(d) => {
                 self.home = Scan::Done(vec![d]);
-                let n = self.rows().len();
-                self.row = self.row.min(n.saturating_sub(1));
-                self.header = n == 0;
+                let rows = self.rows();
+                self.row = self.row.min(rows.len().saturating_sub(1));
+                self.cols.truncate(rows.len());
+                for (col, row) in self.cols.iter_mut().zip(&rows) {
+                    *col = (*col).min(row.items.len().saturating_sub(1));
+                }
+                self.header = rows.is_empty();
                 self.error = None;
             }
             Err(e) => {
@@ -1579,6 +1583,23 @@ mod tests {
         f.handle(Back, &a);
         assert!(matches!(f.screen(), Some(Screen::Browse)));
         assert_eq!(f.handle(Back, &a), vec![FinEffect::Close]);
+    }
+
+    #[test]
+    fn home_refresh_keeps_focus_on_a_remaining_card() {
+        let a = signed_in();
+        let (mut f, _) = Fin::open(&a);
+        let mut data = HomeData {
+            resume: vec![item("m1", "Movie"), item("m2", "Movie")],
+            ..Default::default()
+        };
+        f.on_home(Result::Ok(data.clone()));
+        f.handle(Right, &a);
+        assert_eq!(f.focused_item().unwrap().id, "m2");
+        data.resume.pop();
+        f.on_home(Result::Ok(data));
+        assert_eq!(f.focused_item().unwrap().id, "m1");
+        assert!(matches!(&f.handle(Ok, &a)[..], [FinEffect::Play { item, .. }] if item.id == "m1"));
     }
 
     #[test]

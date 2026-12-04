@@ -28,6 +28,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Child;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use target::Target;
 
@@ -48,9 +49,22 @@ enum Msg {
     Seasons(String, Result<Vec<Item>, String>),
     Episodes(String, Result<Vec<Item>, String>),
     Image(String, Option<String>),
-    /// The player has gone; the reporter found no next episode to start
-    /// in a fresh player (`Some` only if the old one could not take it).
-    PlaybackDone(Option<Box<(jf::Account, Item)>>),
+    PlayerReady(Arc<PlayRequest>, Result<catfyn::PlaybackMedia, String>),
+    /// Refresh Continue watching after the final server report.
+    PlaybackReported,
+}
+
+#[derive(Clone)]
+struct PlayRequest {
+    account: jf::Account,
+    item: Item,
+    from_start: bool,
+}
+
+struct Playback {
+    child: Child,
+    /// Dropping this sender stops a reporter still waiting for this player.
+    _lifetime: mpsc::Sender<()>,
 }
 
 struct App {
@@ -73,8 +87,8 @@ struct App {
     toast: Option<(String, Instant)>,
     /// Bumped to stop waiting for a plex.tv/link code.
     plex_wait: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    player: Option<Child>,
-    was_focused: bool,
+    preparing: Option<Arc<PlayRequest>>,
+    player: Option<Playback>,
 }
 
 impl App {
@@ -103,8 +117,8 @@ impl App {
             fetching: HashSet::new(),
             toast: None,
             plex_wait: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            preparing: None,
             player: None,
-            was_focused: true,
         };
         for e in effects {
             app.effect(&cc.egui_ctx, e);
@@ -283,33 +297,84 @@ impl App {
     }
 
     fn play(&mut self, ctx: &egui::Context, a: jf::Account, item: Item, from_start: bool) {
-        if let Some(mut old) = self.player.take() {
-            let _ = old.kill();
-            let _ = old.wait();
+        if self.player.is_some() || self.preparing.is_some() {
+            return;
         }
         let device = self.accounts.device_id.clone();
-        match catfyn::start_player(&device, &a, &item, from_start) {
+        let request = Arc::new(PlayRequest {
+            account: a,
+            item,
+            from_start,
+        });
+        self.preparing = Some(Arc::clone(&request));
+        if !self.jobs.try_spawn(move || {
+            let media = catfyn::prepare_playback(&device, &request.account, &request.item);
+            Msg::PlayerReady(request, media)
+        }) {
+            self.preparing = None;
+            self.toast(ctx, "Could not prepare the player");
+        }
+    }
+
+    fn player_ready(
+        &mut self,
+        ctx: &egui::Context,
+        request: Arc<PlayRequest>,
+        media: Result<catfyn::PlaybackMedia, String>,
+    ) {
+        if !self
+            .preparing
+            .as_ref()
+            .is_some_and(|pending| Arc::ptr_eq(pending, &request))
+        {
+            return;
+        }
+        self.preparing = None;
+        let PlayRequest {
+            account: a,
+            item,
+            from_start,
+        } = Arc::unwrap_or_clone(request);
+        let device = self.accounts.device_id.clone();
+        match media.and_then(|media| catfyn::start_player(&device, &a, &item, from_start, media)) {
             Ok(child) => {
-                self.player = Some(child);
-                let (tx, rctx) = self.jobs.sender();
+                let (lifetime, ended) = mpsc::channel();
+                self.player = Some(Playback {
+                    child,
+                    _lifetime: lifetime,
+                });
                 let autoplay = catfyn::Autoplay {
                     enabled: self.prefs.autoplay,
                     countdown: self.prefs.countdown,
                 };
-                catfyn::spawn_reporter(
-                    device,
-                    a.clone(),
-                    item,
-                    self.cache.clone(),
-                    autoplay,
-                    move |next| {
-                        let _ = tx.send(Msg::PlaybackDone(next.map(|n| Box::new((a, n)))));
-                        rctx.request_repaint();
-                    },
-                );
+                let cache = self.cache.clone();
+                self.jobs.spawn(move || {
+                    catfyn::report_playback(device, a, item, cache, autoplay, ended);
+                    Msg::PlaybackReported
+                });
+                ctx.request_repaint();
             }
             Err(e) => self.toast(ctx, &e),
         }
+    }
+
+    fn poll_player(&mut self, ctx: &egui::Context) {
+        let Some(player) = &mut self.player else {
+            return;
+        };
+        match player.child.try_wait() {
+            Ok(None) => {
+                ctx.request_repaint_after(Duration::from_millis(200));
+                return;
+            }
+            Ok(Some(status)) if !status.success() => {
+                self.toast(ctx, &format!("mpv stopped ({status})"))
+            }
+            Ok(Some(_)) => {}
+            Err(e) => self.toast(ctx, &format!("Could not check the player ({e})")),
+        }
+        self.player = None;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     }
 
     fn message(&mut self, ctx: &egui::Context, msg: Msg) {
@@ -351,21 +416,69 @@ impl App {
                 self.fetching.remove(&url);
                 self.pictures.insert(url, path);
             }
-            Msg::PlaybackDone(next) => {
-                if let Some(mut p) = self.player.take() {
-                    let _ = p.wait();
-                }
-                if let Some(b) = next {
-                    let (a, item) = *b;
-                    self.play(ctx, a, item, false);
-                } else {
-                    // Fresh "Continue watching" after the film.
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                    if matches!(self.fin.screen(), Some(Screen::Browse)) {
-                        self.effect(ctx, FinEffect::LoadHome);
-                    }
+            Msg::PlayerReady(request, media) => self.player_ready(ctx, request, media),
+            Msg::PlaybackReported => {
+                if matches!(self.fin.screen(), Some(Screen::Browse)) {
+                    self.effect(ctx, FinEffect::LoadHome);
                 }
             }
+        }
+    }
+
+    fn handle_action(&mut self, ctx: &egui::Context, action: Action) {
+        if self.player.is_none() && self.preparing.is_none() {
+            for effect in self.fin.handle(action, &self.accounts) {
+                self.effect(ctx, effect);
+            }
+        }
+    }
+
+    fn handle_input(&mut self, ctx: &egui::Context) {
+        let events = keys::collect(ctx);
+        let actions = self
+            .mapper
+            .map(&events, keys::now(ctx), self.fin.text_mode());
+        let p = self.pointer.collect(ctx);
+        if self.preparing.is_some() {
+            if p.back || actions.contains(&Action::Back) {
+                self.preparing = None;
+            }
+            return;
+        }
+        for action in actions {
+            self.handle_action(ctx, action);
+            if self.preparing.is_some() {
+                return;
+            }
+        }
+        // Mouse: click = focus + OK, right click = Back, wheel = Up/Down.
+        // Hit rects are from the previous frame.
+        if self.player.is_some() {
+            return;
+        }
+        if let Some(pos) = p.click {
+            match hit_test(&self.hits, pos) {
+                Some(Target::Fin(r, c)) => {
+                    if self.fin.focus(r, c, &self.accounts) {
+                        self.handle_action(ctx, Action::Ok);
+                    }
+                }
+                Some(Target::Outside) | None => {}
+            }
+        }
+        if p.back {
+            self.handle_action(ctx, Action::Back);
+        }
+        let (n, action) = if p.wheel > 0 {
+            (p.wheel, Action::Up)
+        } else {
+            (p.wheel.saturating_abs(), Action::Down)
+        };
+        for _ in 0..n.min(5) {
+            self.handle_action(ctx, action);
+        }
+        if self.mapper.needs_tick() {
+            ctx.request_repaint();
         }
     }
 
@@ -417,6 +530,7 @@ fn hit_test(hits: &[(egui::Rect, Target)], pos: egui::Pos2) -> Option<Target> {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_player(ctx);
         for msg in self.jobs.drain() {
             self.message(ctx, msg);
         }
@@ -424,49 +538,11 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        let focused = keys::window_focused(&ctx);
-        if !focused && self.was_focused {
-            self.mapper.reset();
-        }
-        self.was_focused = focused;
-
-        let events = keys::collect(&ctx);
-        let actions = self
-            .mapper
-            .map(&events, keys::now(&ctx), self.fin.text_mode());
-        let p = self.pointer.collect(&ctx);
-        let mut effects = Vec::new();
-        for action in actions {
-            effects.extend(self.fin.handle(action, &self.accounts));
-        }
-        // Mouse: click = focus + OK, right click = Back, wheel = Up/Down.
-        // Hit rects are from the previous frame.
-        if let Some(pos) = p.click {
-            match hit_test(&self.hits, pos) {
-                Some(Target::Fin(r, c)) => {
-                    if self.fin.focus(r, c, &self.accounts) {
-                        effects.extend(self.fin.handle(Action::Ok, &self.accounts));
-                    }
-                }
-                Some(Target::Outside) | None => {}
-            }
-        }
-        if p.back {
-            effects.extend(self.fin.handle(Action::Back, &self.accounts));
-        }
-        let (n, action) = if p.wheel > 0 {
-            (p.wheel, Action::Up)
+        if self.player.is_none() && keys::window_focused(&ctx) {
+            self.handle_input(&ctx);
         } else {
-            (-p.wheel, Action::Down)
-        };
-        for _ in 0..n.min(5) {
-            effects.extend(self.fin.handle(action, &self.accounts));
-        }
-        for e in effects {
-            self.effect(&ctx, e);
-        }
-        if self.mapper.needs_tick() {
-            ctx.request_repaint();
+            self.mapper.reset();
+            self.pointer = pointer::Pointer::new();
         }
 
         let c: Canvas<Target> = Canvas::new(ui, 0);
@@ -482,7 +558,9 @@ impl eframe::App for App {
         if matches!(&self.toast, Some((_, until)) if at >= *until) {
             self.toast = None;
         }
-        if let Some((text, until)) = &self.toast {
+        if self.preparing.is_some() {
+            widgets::toast(&c, "Opening player…  Back to cancel", 1.0);
+        } else if let Some((text, until)) = &self.toast {
             let left = until.saturating_duration_since(at).as_secs_f32();
             widgets::toast(&c, text, (left / 0.3).clamp(0.0, 1.0));
         }
@@ -497,8 +575,8 @@ impl eframe::App for App {
 impl Drop for App {
     fn drop(&mut self) {
         if let Some(mut p) = self.player.take() {
-            let _ = p.kill();
-            let _ = p.wait();
+            let _ = p.child.kill();
+            let _ = p.child.wait();
         }
     }
 }

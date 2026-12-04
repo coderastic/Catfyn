@@ -441,9 +441,22 @@ pub fn auth_value(device_id: &str, token: Option<&str>) -> String {
     s
 }
 
-/// Write the request headers to a private file (0600) that `curl -H @file`
-/// reads, so the token is never on a command line. Returns its path.
-pub fn header_file(device_id: &str, token: Option<&str>) -> Result<PathBuf> {
+/// Private curl headers, retained until the request finishes reading them.
+pub struct RequestHeaders(PathBuf);
+
+impl RequestHeaders {
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for RequestHeaders {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+pub fn header_file(device_id: &str, token: Option<&str>) -> Result<RequestHeaders> {
     write_headers(
         if token.is_some() { "auth" } else { "anon" },
         &format!(
@@ -453,30 +466,21 @@ pub fn header_file(device_id: &str, token: Option<&str>) -> Result<PathBuf> {
     )
 }
 
-/// Header lines in `$XDG_RUNTIME_DIR/catfyn-headers-{tag}` (0600).
-pub fn write_headers(tag: &str, text: &str) -> Result<PathBuf> {
+/// Each concurrent request owns its file, including requests to different
+/// accounts and servers. Curl opens it after the child process starts.
+pub fn write_headers(tag: &str, text: &str) -> Result<RequestHeaders> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    let dir = crate::env::runtime_dir();
-    let path = dir.join(format!("catfyn-headers-{tag}"));
-    // A temporary name of its own per call: requests run in parallel
-    // (Browse rows, the home rows, the player), and a shared one let
-    // one call delete another's half-written file ("No such file or
-    // directory" while scrolling). The rename is atomic, so curl always
-    // reads a whole file.
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp-{}-{n}", std::process::id()));
-    let _ = std::fs::remove_file(&tmp);
-    let mut f = std::fs::OpenOptions::new()
+    let name = format!("catfyn-headers-{tag}-{}", crate::util::random_hex(16)?);
+    let path = crate::env::runtime_dir().join(name);
+    let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(&tmp)?;
-    f.write_all(text.as_bytes())?;
-    drop(f);
-    std::fs::rename(&tmp, &path)?;
-    Ok(path)
+        .open(&path)?;
+    let headers = RequestHeaders(path);
+    file.write_all(text.as_bytes())?;
+    Ok(headers)
 }
 
 /// `curl` for one API call. `body` makes it a POST.
@@ -1444,12 +1448,16 @@ mod tests {
     #[test]
     fn header_file_survives_parallel_requests() {
         let threads: Vec<_> = (0..16)
-            .map(|_| {
-                std::thread::spawn(|| {
+            .map(|i| {
+                std::thread::spawn(move || {
+                    let token = format!("test-{i}");
                     for _ in 0..50 {
-                        let p = header_file("dev", Some("tok")).unwrap();
-                        let s = std::fs::read_to_string(&p).unwrap();
-                        assert!(s.contains("Token=\"tok\""));
+                        let headers = header_file("dev", Some(&token)).unwrap();
+                        let path = headers.path().to_owned();
+                        let s = std::fs::read_to_string(&path).unwrap();
+                        assert!(s.contains(&format!("Token=\"{token}\"")));
+                        drop(headers);
+                        assert!(!path.exists());
                     }
                 })
             })
